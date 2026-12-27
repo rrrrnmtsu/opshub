@@ -12,7 +12,6 @@ use opshub_runner::{CostSample, RunnerEvent, RunningAgent, WinSize};
 use ratatui::backend::CrosstermBackend;
 use ratatui::Terminal;
 use std::collections::VecDeque;
-use std::io::Stdout;
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -159,8 +158,11 @@ pub async fn run(opts: AppOptions) -> Result<()> {
     }
     drop(tx);
 
-    let mut terminal = init_terminal().context("init terminal")?;
+    let _restore = TerminalGuard::enter().context("init terminal")?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))
+        .context("Terminal::new")?;
     let mut events = EventStream::new();
+    let mut output_open = true;
 
     let initial = terminal.size().context("terminal size")?;
     resize_agents_for(
@@ -183,7 +185,9 @@ pub async fn run(opts: AppOptions) -> Result<()> {
 
         tokio::select! {
             _ = tick.tick() => {}
-            msg = rx.recv() => match msg {
+            // A closed receiver is permanently ready. Keep the final screen
+            // readable without spinning the render loop after the last exit.
+            msg = rx.recv(), if output_open => match msg {
                 Some(AppMsg::Bytes { agent, bytes }) => {
                     if let Some(view) = state.agents.get_mut(agent) {
                         let replies = view.screen.process(&bytes);
@@ -209,7 +213,7 @@ pub async fn run(opts: AppOptions) -> Result<()> {
                         state.status = "all agents exited — press Ctrl-Q to close".into();
                     }
                 }
-                None => {}
+                None => output_open = false,
             },
             maybe_ev = events.next() => match maybe_ev {
                 Some(Ok(Event::Key(key))) => {
@@ -230,7 +234,6 @@ pub async fn run(opts: AppOptions) -> Result<()> {
         }
     };
 
-    restore_terminal(&mut terminal).ok();
     outcome
 }
 
@@ -303,6 +306,9 @@ fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
         KeyCode::Down => Some(b"\x1b[B".to_vec()),
         KeyCode::Home => Some(b"\x1b[H".to_vec()),
         KeyCode::End => Some(b"\x1b[F".to_vec()),
+        KeyCode::Delete => Some(b"\x1b[3~".to_vec()),
+        KeyCode::PageUp => Some(b"\x1b[5~".to_vec()),
+        KeyCode::PageDown => Some(b"\x1b[6~".to_vec()),
         _ => None,
     }
 }
@@ -335,22 +341,43 @@ fn resize_agents_for(
     }
 }
 
-fn init_terminal() -> Result<Terminal<CrosstermBackend<Stdout>>> {
-    enable_raw_mode().context("enable_raw_mode")?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture).context("enter alt screen")?;
-    let backend = CrosstermBackend::new(stdout);
-    Terminal::new(backend).context("Terminal::new")
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> Result<Self> {
+        enable_raw_mode().context("enable_raw_mode")?;
+        let guard = Self;
+        execute!(std::io::stdout(), EnterAlternateScreen, EnableMouseCapture)
+            .context("enter alt screen")?;
+        Ok(guard)
+    }
 }
 
-fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<Stdout>>) -> Result<()> {
-    disable_raw_mode().ok();
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )
-    .ok();
-    terminal.show_cursor().ok();
-    Ok(())
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            std::io::stdout(),
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn forwards_editing_and_paging_keys() {
+        for (code, expected) in [
+            (KeyCode::Delete, b"\x1b[3~"),
+            (KeyCode::PageUp, b"\x1b[5~"),
+            (KeyCode::PageDown, b"\x1b[6~"),
+        ] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            assert_eq!(encode_key(key), Some(expected.to_vec()));
+        }
+    }
 }
